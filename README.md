@@ -115,7 +115,7 @@ Look for a completion in the JSON response. For an OpenAI-compatible client, use
 
 Total response time is measured from request to stream completion and excludes model loading and grading. Output tokens include reasoning and code. Decode tok/s is estimated from the first to last streamed output token, excluding time to first token. These results describe one task, not model-wide speed or quality.
 
-[Benchmark prompt](benchmark/task.txt) · [Grader](benchmark/grade.py) · [Raw timings, test logs, and generated code](benchmark/). Generated code is test evidence; grade it in an isolated environment.
+[Download the benchmark files](benchmark.zip) and extract the archive. It contains the prompt, grader, raw timings, test logs and generated code. Run the grader in an isolated environment.
 
 ## Credits
 
