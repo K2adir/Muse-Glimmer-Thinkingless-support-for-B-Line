@@ -1,5 +1,7 @@
 # Muse Glimmer Thinkingless support for B-Line (experimental)
 
+model downloaded from: https://huggingface.co/Ash-Eriga/Muse-Glimmer-1.5-30B-Thinkingless
+
 An opt-in **single-GPU** B-Line runtime patch that applies [Ash-Eriga’s Muse Glimmer 1.5 Thinkingless adapter](https://huggingface.co/Ash-Eriga/Muse-Glimmer-1.5-30B-Thinkingless) to the existing Muse model at inference time. The release artifact is source code, not a model or a GGUF. The Thinkingless tensors retain their separate BF16 factors rather than being rounded into the base model’s INT4 grid. This is not a claim of equivalence to the author’s merged BF16 or quantized GGUF model.
 
 ## Apply and run
