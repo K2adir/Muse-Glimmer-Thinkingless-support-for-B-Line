@@ -1,12 +1,12 @@
-# Muse Glimmer Thinkingless support for B-Line (experimental)
+# Muse Glimmer 1.5 30B Thinkingless support for B-Line (experimental)
 
 model downloaded from: https://huggingface.co/Ash-Eriga/Muse-Glimmer-1.5-30B-Thinkingless
 
-An opt-in **single-GPU** B-Line runtime patch that applies [Ash-Eriga’s Muse Glimmer 1.5 Thinkingless adapter](https://huggingface.co/Ash-Eriga/Muse-Glimmer-1.5-30B-Thinkingless) to the existing Muse model at inference time. The release artifact is source code, not a model or a GGUF. The Thinkingless tensors retain their separate BF16 factors rather than being rounded into the base model’s INT4 grid. This is not a claim of equivalence to the author’s merged BF16 or quantized GGUF model.
+An opt-in **single-GPU** B-Line runtime patch that applies [Ash-Eriga’s Muse Glimmer 1.5 30B Thinkingless adapter](https://huggingface.co/Ash-Eriga/Muse-Glimmer-1.5-30B-Thinkingless) to the existing Muse Glimmer 1.5 30B model at inference time. The release artifact is source code, not a model or a GGUF. The Thinkingless tensors retain their separate BF16 factors rather than being rounded into the base model’s INT4 grid. This is not a claim of equivalence to the author’s merged BF16 or quantized GGUF model.
 
 ## How to use it
 
-Run these steps on a Linux inference host. Already running Muse on one GPU? Reuse your existing model paths and startup options, build a separate patched server, and add the environment variable in step 4. For assisted setup, share the [agent handoff](AGENT-HANDOFF.md).
+Run these steps on a Linux inference host. Already running Muse Glimmer 1.5 30B on one GPU? Reuse your existing model paths and startup options, build a separate patched server, and add the environment variable in step 4. For assisted setup, share the [agent handoff](AGENT-HANDOFF.md).
 
 ### 1. Prepare the host and model files
 
@@ -87,30 +87,30 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"muse","messages":[{"role":"user","content":"Write a Python function that returns the larger of two numbers."}],"max_tokens":512}'
 ```
 
-Look for a completion in the JSON response. For an OpenAI-compatible client, use base URL `http://127.0.0.1:8000/v1` and model `muse`. To return to regular Muse, stop the server with Ctrl+C, run `unset XEN_MUSE_THINKINGLESS_ADAPTER` in its shell and repeat the launch command.
+Look for a completion in the JSON response. For an OpenAI-compatible client, use base URL `http://127.0.0.1:8000/v1` and model `muse`. To return to Muse Glimmer 1.5 30B without the adapter, stop the server with Ctrl+C, run `unset XEN_MUSE_THINKINGLESS_ADAPTER` in its shell and repeat the launch command.
 
-## Benchmarks: B-Line Muse vs. B-Line Thinkingless
+## Benchmarks: Muse Glimmer 1.5 30B vs. Thinkingless on B-Line
 
-**Thinkingless finished this coding task 28–31% sooner and generated 31–33% fewer tokens.** All four completed answers passed 19/19 tests. Regular Muse decoded slightly faster in tokens per second; Thinkingless finished sooner because it generated fewer tokens.
+**Thinkingless finished this coding task 28–31% sooner and generated 31–33% fewer tokens.** All four completed answers passed 19/19 tests. Muse Glimmer 1.5 30B decoded slightly faster in tokens per second; Thinkingless finished sooner because it generated fewer tokens.
 
-**Task:** Implement a Python dependency scheduler with worker limits, priorities, cycle detection, failure propagation, and zero-duration jobs. The grader covers 200 randomized DAGs and includes 100,000-task stress cases. **Setup:** One Intel Arc Pro B70, one request at a time, identical B-Line build and Muse QAT base, DBlaze-P8 on both, 65,536-token context, temperature 0, seed 42, and the same 566-token prompt with no cached prompt tokens. Only the Thinkingless adapter changed. One run per variant and effort at each output cap.
+**Task:** Implement a Python dependency scheduler with worker limits, priorities, cycle detection, failure propagation, and zero-duration jobs. The grader covers 200 randomized DAGs and includes 100,000-task stress cases. **Setup:** One Intel Arc Pro B70, one request at a time, identical B-Line build and Muse Glimmer 1.5 30B QAT base, DBlaze-P8 on both, 65,536-token context, temperature 0, seed 42, and the same 566-token prompt with no cached prompt tokens. Only the Thinkingless adapter changed. One run per variant and effort at each output cap.
 
 ### 24,576-token output cap
 
 | Effort | Variant | Time to first token | Time to first code | Total response time | Output tokens | Decode tok/s | Tests passed |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `high` | Regular Muse | 0.242 s | 65.13 s | 67.28 s | 9,374 | 139.8 | 19/19 |
+| `high` | Muse Glimmer 1.5 30B | 0.242 s | 65.13 s | 67.28 s | 9,374 | 139.8 | 19/19 |
 | `high` | **Thinkingless** | 0.246 s | **43.63 s** | **46.37 s** | **6,321** | 137.0 | 19/19 |
-| `xhigh` | Regular Muse | 0.248 s | 114.00 s | 116.33 s | 15,419 | 132.8 | 19/19 |
+| `xhigh` | Muse Glimmer 1.5 30B | 0.248 s | 114.00 s | 116.33 s | 15,419 | 132.8 | 19/19 |
 | `xhigh` | **Thinkingless** | 0.253 s | **80.88 s** | **83.29 s** | **10,597** | 127.6 | 19/19 |
 
 ### 8,192-token output cap
 
 | Effort | Variant | Total response time | Output tokens | Decode tok/s | Result |
 |---|---|---:|---:|---:|---|
-| `high` | Regular Muse | 61.61 s | 8,192 | 133.5 | Capped before emitting code |
+| `high` | Muse Glimmer 1.5 30B | 61.61 s | 8,192 | 133.5 | Capped before emitting code |
 | `high` | **Thinkingless** | **45.75 s** | **6,321** | 138.9 | Finished; **19/19** tests passed |
-| `xhigh` | Regular Muse | 64.23 s | 8,192 | 128.0 | Capped before emitting code |
+| `xhigh` | Muse Glimmer 1.5 30B | 64.23 s | 8,192 | 128.0 | Capped before emitting code |
 | `xhigh` | Thinkingless | 66.30 s | 8,192 | 124.0 | Capped before emitting code |
 
 Total response time is measured from request to stream completion and excludes model loading and grading. Output tokens include reasoning and code. Decode tok/s is estimated from the first to last streamed output token, excluding time to first token. These results describe one task, not model-wide speed or quality.
@@ -119,4 +119,4 @@ Total response time is measured from request to stream completion and excludes m
 
 ## Credits
 
-Meta: Muse Glimmer model. Ash-Eriga: Thinkingless weight edit and adapter. nxtlvlyt/B-Line, built on Niluthon/Xenithium: inference engine and tooling. Retain the upstream `LICENSE` and `NOTICE` when redistributing source. The bundle intentionally contains no upstream model weights or adapter files.
+Meta: Muse Glimmer 1.5 30B model. Ash-Eriga: Thinkingless weight edit and adapter. nxtlvlyt/B-Line, built on Niluthon/Xenithium: inference engine and tooling. Retain the upstream `LICENSE` and `NOTICE` when redistributing source. The bundle intentionally contains no upstream model weights or adapter files.
