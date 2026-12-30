@@ -1,0 +1,417 @@
+Subject: [EXPERIMENT] Fuse the TP1 Thinkingless output update into gate and post-norm
+
+This is a second patch for the B-Line source tree. It can be added as an
+optional experiments/thinkingless-fusion.patch file in K2adir's repository.
+It does not replace his patch. No weights or third-party executables are
+included. No oneAPI build or Intel GPU run has been performed.
+
+Prerequisites
+  B-Line v1.5.0 at 6325dd2d603293c9de4b4dcf9934f8869b109269 with
+  bline-v1.5.0-thinkingless.patch already applied (SHA256 of original patch
+  ac7dbebc160f5b2789d1156c9a4e61adc10f283d26371da4ff5899122a20c30a).
+  Retain the B-Line and adapter authors' LICENSE and NOTICE.
+
+Implementation
+  The INT4-KV gate kernel computes one FP32 A dot per 256 gated inputs
+  before int8 quantization. It stores 16 partials per row in the idle
+  standalone gate buffer. Each post-norm work-item independently reduces
+  those 16 values and adds B times the result before the first BF16 cast.
+  This changes summation order. The old path stays the default and has a
+  separate persistent KV namespace. The layer 51 gate is unchanged.
+
+Validation on an existing B70 test machine
+  In a disposable, already patched source tree, inspect this file first.
+  git apply --check /path/to/thinkingless-fusion.patch
+  git apply /path/to/thinkingless-fusion.patch
+  Use the original build instructions with a fresh build directory,
+  matching oneAPI environment and tests enabled. Run the existing host
+  and kernel tests. The latter now checks the 16 partials, residual and
+  next QAT codes for an exactly representable fixture at 1/17/24/40 rows.
+  These tests do not establish end-to-end equivalence.
+
+  Use the same binary and enable the original adapter for both runs.
+  Require TP1, full QAT, oneDNN and INT4 KV. Keep graph and drafter
+  settings fixed. Restart the server to change the environment.
+  A: XEN_MUSE_THINKINGLESS_FUSE=0
+  B: XEN_MUSE_THINKINGLESS_FUSE=1
+  Check the log for "selecting fused Thinkingless o_proj" in B. Confirm
+  dispatch with a GPU trace. If that path is absent, discard the run.
+  Use XEN_MUSE_PROF=1 for diagnosis only. It synchronizes phases.
+  Measure normal graph timings without profiling. Keep spill and prefix
+  caches isolated. Warm each variant and interleave paired runs.
+  First replay identical token IDs, positions and verification shapes.
+  Compare logits, top-token disagreement, median and p95 step time.
+  Then compare accepted draft tokens per step, wall time and correctness
+  on several prompts with matched settings. A faster kernel can still
+  reduce overall throughput. No performance or bitwise parity claim.
+
+diff --git a/src/arch/muse/engine_model.cpp b/src/arch/muse/engine_model.cpp
+--- a/src/arch/muse/engine_model.cpp
++++ b/src/arch/muse/engine_model.cpp
+@@ -358,6 +358,8 @@
+     Fabric *fab;
+     void operator()(void *p) const noexcept { try { fab->release(p); } catch (...) {} }
+   };
++  bool thinkingless_fusion = false;
++  bool logged_thinkingless_fusion = false;
+   uint64_t thinkingless_fingerprint = 0;
+   std::unique_ptr<uint16_t, ReleaseDevice> thinkingless_ab{nullptr, {&fab}};
+   // One FP32 dot per row, reused serially on TP1's compute queue. Released after graphs are cleared and queues drained.
+@@ -648,6 +650,7 @@
+     if (thinkingless_mid) {
+       mix_str("muse-thinkingless-rank1-fp32-v1");
+       mix_u64(thinkingless_fingerprint);
++      if (thinkingless_fusion) mix_str("tp1-int4kv-rank1-partials16-v1");
+     }
+     mix_str(model_dir);
+     uint64_t base_tag = h ? h : 1ULL;
+@@ -1112,6 +1115,14 @@
+       if (p.kind == ThinkinglessWeights::Kind::output) layers[l].thinkingless_o = ab + p.offset;
+     }
+     thinkingless_fingerprint = plan.fingerprint;
++    // Decide once, before graph capture and spill initialization.
++    const char *fuse = std::getenv("XEN_MUSE_THINKINGLESS_FUSE");
++    thinkingless_fusion = fuse && std::strcmp(fuse, "1") == 0 && C == 1 && kv_i4 &&
++                          qat_on && qat_full && qat_onednn && !debug &&
++                          !std::getenv("XEN_MUSE_NO_FUSE_NORM") && !std::getenv("XEN_MUSE_NO_FUSE_PAIR_NORM");
++    if (fuse && !opts.quiet)
++      std::fprintf(stderr, "muse: experimental Thinkingless fusion %s\n",
++                   thinkingless_fusion ? "enabled for eligible o_proj layers" : "off");
+     if (!opts.quiet)
+       std::fprintf(stderr, "muse: Thinkingless adapter active (TP1, rank=alpha=1, 11 projections, %zu BF16 weight bytes, %s)\n",
+                    bytes, opts.thinkingless_adapter.c_str());
+@@ -2727,19 +2738,33 @@
+         }
+       }
+       if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); if (local) PA.attn_loc_ms += ms(t0, t1); else PA.attn_glob_ms += ms(t0, t1); t0 = t1; }
++      // TP1 only. With fused QKVG the standalone gate buffer is idle until
++      // the next layer. Reuse its first 16 floats per row on the in-order queue.
++      float *o_parts = nullptr;
++      const uint16_t *o_b = nullptr;
+       for (int c = 0; c < C; ++c) {
+         CardState &S = cs[static_cast<size_t>(c)];
+         LayerW &w = S.layers[static_cast<size_t>(l)];
+         const int cnt = S.rows_c;
+         sycl::queue &q = fab.compute(static_cast<size_t>(c));
+         const bool fused_qkvg = can_qat_qkvg(c, l);
+-        // The fused gate+prequant emits only QAT codes; the rank-one o_proj also needs the gated BF16 rows.
+-        const bool fused_gate_q = !w.thinkingless_o && fused_qkvg && w.o4.corr != nullptr && !w.o_m.valid() && !debug &&
+-                                  S.qat_aq != nullptr && S.qat_sa != nullptr && S.qat_rs != nullptr;
++        const bool gate_ready = fused_qkvg && w.o4.corr && !w.o_m.valid() && !debug &&
++                                S.qat_aq && S.qat_sa && S.qat_rs;
++        if (thinkingless_fusion && w.thinkingless_o && gate_ready && w.o4.w && S.gate_f &&
++            fuse_pair_norm && !lane_here && QDl == 4096 && D == 6656 && can_qat_mlp(c, l)) {
++          o_parts = S.gate_f;
++          o_b = w.thinkingless_o + QDl;
++          if (!logged_thinkingless_fusion && !opts.quiet) {
++            std::fprintf(stderr, "muse: selecting fused Thinkingless o_proj (layer=%d, rows=%d)\n", l, cnt);
++            logged_thinkingless_fusion = true;
++          }
++        }
++        const bool fused_gate_q = gate_ready && (!w.thinkingless_o || o_parts);
+         if (fused_gate_q) {
+           if (kv_i4)
+             gpu::gate_apply_unrot128_strided_qat_prequant(q, S.attn_b, S.qkvg_f + QDl + 2 * KVDl, cnt, QDl, QKVGl,
+-                                                          S.qat_aq, S.qat_sa, S.qat_rs);
++                                                          S.qat_aq, S.qat_sa, S.qat_rs,
++                                                          o_parts ? w.thinkingless_o : nullptr, o_parts);
+           else
+             gpu::gate_apply_strided_qat_prequant(q, S.attn_b, S.qkvg_f + QDl + 2 * KVDl, cnt, QDl, QKVGl,
+                                                  S.qat_aq, S.qat_sa, S.qat_rs);
+@@ -2785,7 +2810,8 @@
+               fab.compute(static_cast<size_t>(c)), S.o_f, tp_col ? &S.wire : nullptr, par,
+               S.res, w.post_attn, w.pre_ffn, D, cfg.post_norm_eps, cfg.rms_eps, cnt, true,
+               do_qat ? nullptr : S.xn,
+-              do_qat ? S.qat_aq : nullptr, do_qat ? S.qat_sa : nullptr, do_qat ? S.qat_rs : nullptr, ng_pad_D);
++              do_qat ? S.qat_aq : nullptr, do_qat ? S.qat_sa : nullptr, do_qat ? S.qat_rs : nullptr, ng_pad_D,
++              o_parts, o_b);
+         }
+         if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.post_ms += ms(t0, t1); t0 = t1; }
+         bool ran_pq = false;
+diff --git a/src/arch/muse/engine_kernels.cpp b/src/arch/muse/engine_kernels.cpp
+--- a/src/arch/muse/engine_kernels.cpp
++++ b/src/arch/muse/engine_kernels.cpp
+@@ -1052,7 +1052,7 @@
+ namespace {
+ class GateApplyK;
+ class GateApplyUnrot128StridedK;
+-class GateApplyUnrot128StridedQatPrequantK;
++template <bool RankOne> class GateApplyUnrot128StridedQatPrequantK;
+ }
+ void gate_apply(sycl::queue &q, bf16 *attn, const float *gate, int n) {
+   q.parallel_for<GateApplyK>(sycl::range<1>(static_cast<size_t>(n)), [=](sycl::id<1> id) {
+@@ -1170,8 +1170,10 @@
+   });
+ }
+ 
+-void gate_apply_unrot128_strided_qat_prequant(sycl::queue &q, const bf16 *attn, const float *gate, int rows, int cols, int ld_gate,
+-                                              int8_t *aq, float *sa, bf16 *rs_bf16) {
++template <bool RankOne>
++static void gate_apply_unrot128_strided_qat_prequant_impl(sycl::queue &q, const bf16 *attn, const float *gate, int rows, int cols, int ld_gate,
++                                              int8_t *aq, float *sa, bf16 *rs_bf16,
++                                              const uint16_t *rank_one_a, float *partials) {
+   if (rows < 1 || cols < 256 || (cols % 256) != 0 || ld_gate < cols)
+     throw std::invalid_argument("gate_apply_unrot128_strided_qat_prequant: invalid dims");
+   const int ng = cols / 256;
+@@ -1179,7 +1181,7 @@
+   constexpr int kWg = 128;  // 2 x 64-thread halves, one per 128-dim head in the 256-elem QAT group
+   q.submit([&](sycl::handler &cgh) {
+     sycl::local_accessor<float, 1> smem(sycl::range<1>(256), cgh);
+-    cgh.parallel_for<GateApplyUnrot128StridedQatPrequantK>(
++    cgh.parallel_for<GateApplyUnrot128StridedQatPrequantK<RankOne>>(
+         sycl::nd_range<1>(static_cast<size_t>(rows) * ng * kWg, kWg), [=](sycl::nd_item<1> it) {
+           const size_t grp = it.get_group(0);
+           const int lid = static_cast<int>(it.get_local_id(0));
+@@ -1212,6 +1214,13 @@
+           const float x1 = b2f(f2b(bf16_round(a1 * bf16_round(sigmoidf(gv1)))));
+           const float amax = sycl::reduce_over_group(it.get_group(), sycl::fmax(sycl::fabs(x0), sycl::fabs(x1)), sycl::maximum<float>());
+           const float rsum = sycl::reduce_over_group(it.get_group(), x0 + x1, sycl::plus<float>());
++          if constexpr (RankOne) {
++            // Use gated BF16 values before int8 quantization. One group owns 256 columns.
++            const float pair = x0 * bf16_bits_to_float(rank_one_a[col_h + tid]) +
++                               x1 * bf16_bits_to_float(rank_one_a[col_h + tid + 64]);
++            const float partial = sycl::reduce_over_group(it.get_group(), pair, sycl::plus<float>());
++            if (lid == 0) partials[grp] = partial;
++          }
+           const float s = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+           const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+           if (lid == 0) {
+@@ -1233,6 +1242,20 @@
+           dst[tid + 64] = quant_i8(x1);
+         });
+   });
++}
++
++void gate_apply_unrot128_strided_qat_prequant(sycl::queue &q, const bf16 *attn, const float *gate, int rows, int cols, int ld_gate,
++                                              int8_t *aq, float *sa, bf16 *rs_bf16,
++                                              const uint16_t *rank_one_a, float *partials) {
++  if (rank_one_a || partials) {
++    if (!rank_one_a || !partials || cols != 4096)
++      throw std::invalid_argument("invalid Muse rank-one gate inputs");
++    gate_apply_unrot128_strided_qat_prequant_impl<true>(
++        q, attn, gate, rows, cols, ld_gate, aq, sa, rs_bf16, rank_one_a, partials);
++  } else {
++    gate_apply_unrot128_strided_qat_prequant_impl<false>(
++        q, attn, gate, rows, cols, ld_gate, aq, sa, rs_bf16, nullptr, nullptr);
++  }
+ }
+ 
+ // ---- SwiGLU + softcap ---------------------------------------------------------------------------------------------
+diff --git a/src/arch/muse/engine_kernels.hpp b/src/arch/muse/engine_kernels.hpp
+--- a/src/arch/muse/engine_kernels.hpp
++++ b/src/arch/muse/engine_kernels.hpp
+@@ -109,8 +109,10 @@
+ // Unrotate Hadamard-rotated V attention output ((1/sqrt(128)) * D * H_128 * attn) per 128-dim head and apply sigmoid gate.
+ void gate_apply_unrot128_strided(sycl::queue &q, bf16 *attn, const float *gate, int rows, int cols, int ld_gate);
+ // Fused unrotate + sigmoid gate + QAT g256 int8 activation prequantization (2 x 128-dim heads per 256-elem QAT group).
++// Optional rank_one_a[4096] as BF16 bits and FP32 partials[rows][16] must be supplied together.
+ void gate_apply_unrot128_strided_qat_prequant(sycl::queue &q, const bf16 *attn, const float *gate, int rows, int cols, int ld_gate,
+-                                              int8_t *aq, float *sa, bf16 *rs_bf16);
++                                              int8_t *aq, float *sa, bf16 *rs_bf16,
++                                              const uint16_t *rank_one_a = nullptr, float *partials = nullptr);
+ 
+ // out[r] = argmax_j logits[r][j], the lowest index on ties (std::max_element's pick); logits fp32 [rows][n].
+ void argmax_rows(sycl::queue &q, const float *logits, int rows, int n, int32_t *out);
+diff --git a/include/xenithium/kernels/residual/muse_pair_norm.hpp b/include/xenithium/kernels/residual/muse_pair_norm.hpp
+--- a/include/xenithium/kernels/residual/muse_pair_norm.hpp
++++ b/include/xenithium/kernels/residual/muse_pair_norm.hpp
+@@ -38,7 +38,10 @@
+     int8_t *qat_aq,
+     float *qat_sa,
+     sycl::ext::oneapi::bfloat16 *qat_rs,
+-    int ng_pad);
++    int ng_pad,
++    // Optional TP1 only. FP32 [rows][16] and BF16 storage bits [6656].
++    const float *rank_one_parts = nullptr,
++    const uint16_t *rank_one_b = nullptr);
+ 
+ 
+ // ---- TP4 prefill lane exchange (copy-engine transport; see engine_model.cpp lane_exchange) ----
+diff --git a/src/kernels/residual/muse_pair_norm.cpp b/src/kernels/residual/muse_pair_norm.cpp
+--- a/src/kernels/residual/muse_pair_norm.cpp
++++ b/src/kernels/residual/muse_pair_norm.cpp
+@@ -29,7 +29,7 @@
+ static_assert(kI8CodeWords + kI8SubGroups / 2 <= kGroupCols, "int8-g32 wire payload must fit inside one 256-word group slot");
+ 
+ // WIRE_MODE: 0 = TP1 (no wire), 1 = fp32 wire, 2 = bf16 wire, 3 = int8-g32 wire; QUAD = false (TP2) / true (TP4 WireQuad)
+-template <int WIRE_MODE, bool DO_QAT, bool WRITE_XN, bool QUAD>
++template <int WIRE_MODE, bool DO_QAT, bool WRITE_XN, bool QUAD, bool RankOne>
+ class MusePairNormQatK;
+ 
+ inline esimd::simd<float, kGroupCols> i8_exchange_256(
+@@ -142,7 +142,7 @@
+   return total;
+ }
+ 
+-template <int WIRE_MODE, bool DO_QAT, bool WRITE_XN, bool QUAD>
++template <int WIRE_MODE, bool DO_QAT, bool WRITE_XN, bool QUAD, bool RankOne = false>
+ sycl::event launch_fused(
+     sycl::queue &q,
+     const float *part,
+@@ -162,7 +162,10 @@
+     bf16 *qat_rs,
+     int ng_pad,
+     const uint8_t *lane_own,
+-    const uint8_t *lane_peer) {
++    const uint8_t *lane_peer,
++    const float *rank_one_parts = nullptr,
++    const uint16_t *rank_one_b = nullptr) {
++  static_assert(!RankOne || (WIRE_MODE == 0 && !QUAD && DO_QAT && !WRITE_XN));
+   constexpr bool kHasWire = (WIRE_MODE != 0 && WIRE_MODE != 4);
+   const int ng = n / kGroupCols;
+   uint32_t *const wire_inbox = (kHasWire && !QUAD) ? wire->inbox : nullptr;
+@@ -175,7 +178,7 @@
+   const size_t at0 = kHasWire ? static_cast<size_t>(parity & 1) * static_cast<size_t>(wire->rows_max) : 0ull;
+   const int wire_n_max = kHasWire ? wire->n_max : 0;
+ 
+-  return q.parallel_for<MusePairNormQatK<WIRE_MODE, DO_QAT, WRITE_XN, QUAD>>(
++  return q.parallel_for<MusePairNormQatK<WIRE_MODE, DO_QAT, WRITE_XN, QUAD, RankOne>>(
+       sycl::nd_range<1>(static_cast<size_t>(rows) * static_cast<size_t>(ng), static_cast<size_t>(ng)),
+       [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+         // Two disjoint 256-byte SLM banks (bank 0 = ss1, bank 1 = ss2) eliminate any cross-barrier overwrite hazard.
+@@ -322,10 +325,22 @@
+             ss1_v += of * of;
+           }
+         } else {
+-          // TP1 (no wire): round fp32 partial -> bf16 (matches post_norm_add_rmsnorm bf16_round).
+-#pragma unroll
+-          for (int ch = 0; ch < kChunksPerGroup; ++ch) {
+-            const esimd::simd<float, kChunk> pf = esimd::block_load<float, kChunk>(part + base + ch * kChunk);
++          // TP1. Correct the FP32 projection BEFORE the first BF16 cast and RMS sum.
++          // Repeating the 16-float reduction per work-item avoids a new SLM barrier.
++          float ax = 0.f;
++          if constexpr (RankOne) {
++            const auto v = esimd::block_load<float, 16>(rank_one_parts + static_cast<size_t>(row) * 16);
++            ax = esimd::reduce<float>(v, std::plus<>{});
++          }
++#pragma unroll
++          for (int ch = 0; ch < kChunksPerGroup; ++ch) {
++            esimd::simd<float, kChunk> pf = esimd::block_load<float, kChunk>(part + base + ch * kChunk);
++            if constexpr (RankOne) {
++              auto bits = esimd::block_load<uint16_t, kChunk>(rank_one_b + c0 + ch * kChunk);
++              const esimd::simd<bf16, kChunk> b = bits.template bit_cast_view<bf16>().read();
++              const esimd::simd<float, kChunk> bf = b;
++              pf += bf * ax;
++            }
+             const esimd::simd<bf16, kChunk> ob = pf;
+             o_bf16.template select<kChunk, 1>(ch * kChunk) = ob;
+             const esimd::simd<float, kChunk> of = ob;
+@@ -481,7 +496,9 @@
+     int8_t *qat_aq,
+     float *qat_sa,
+     bf16 *qat_rs,
+-    int ng_pad) {
++    int ng_pad,
++    const float *rank_one_parts,
++    const uint16_t *rank_one_b) {
+   if (rows < 1 || n < kGroupCols || (n % kGroupCols) != 0 || (n / kGroupCols) > kMaxGroups)
+     throw std::invalid_argument("muse_pair_post_norm_rmsnorm_qat: invalid rows=" + std::to_string(rows) + " n=" + std::to_string(n));
+   if (!part || !res || !post_gain || !pre_gain)
+@@ -490,6 +507,13 @@
+     throw std::invalid_argument("muse_pair_post_norm_rmsnorm_qat: need at least one of xn_out or qat_aq");
+   if (qat_aq && (!qat_sa || !qat_rs || ng_pad < n / kGroupCols || (reinterpret_cast<uintptr_t>(qat_aq) & 3u) != 0))
+     throw std::invalid_argument("muse_pair_post_norm_rmsnorm_qat: invalid qat scratch, alignment, or ng_pad");
++  if (rank_one_parts || rank_one_b) {
++    if (!rank_one_parts || !rank_one_b || wire || n != 6656 || !qat_aq || xn_out)
++      throw std::invalid_argument("invalid Muse rank-one post-norm inputs");
++    return launch_fused<0, true, false, false, true>(
++        q, part, nullptr, 0, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
++        nullptr, qat_aq, qat_sa, qat_rs, ng_pad, nullptr, nullptr, rank_one_parts, rank_one_b);
++  }
+   if (wire) {
+     if (wire->split)
+       throw std::invalid_argument("muse_pair_post_norm_rmsnorm_qat: non-split PairRowsWire only");
+diff --git a/tests/test_muse_thinkingless_kernel.cpp b/tests/test_muse_thinkingless_kernel.cpp
+--- a/tests/test_muse_thinkingless_kernel.cpp
++++ b/tests/test_muse_thinkingless_kernel.cpp
+@@ -3,6 +3,9 @@
+ #include <cstdint>
+ #include <stdexcept>
+ #include <vector>
++#include <cstring>
++#include <type_traits>
++#include "xenithium/kernels/residual/muse_pair_norm.hpp"
+ 
+ #include "../src/arch/muse/engine_kernels.hpp"
+ #include "xenithium/rt/fabric.hpp"
+@@ -43,6 +46,73 @@
+   for (void *p : {static_cast<void *>(xd), static_cast<void *>(abd), static_cast<void *>(yd), static_cast<void *>(mid)}) fab.release(p);
+ }
+ 
++// Exact sparse A and dyadic data make both reductions order-independent here.
++// Compare the producer partials and the full correction through residual + next QAT.
++void check_fusion(xenithium::Fabric &fab, int rows) {
++  using BF = gpu::bf16;
++  constexpr int k = 4096, n = 6656, stride = 8704, offset = 4608, groups = 16;
++  auto &q = fab.compute(0);
++  std::vector<void *> owned;
++  auto upload = [&](const auto &v) {
++    using T = typename std::decay_t<decltype(v)>::value_type;
++    auto *p = static_cast<T *>(fab.alloc(0, v.size() * sizeof(T)));
++    owned.push_back(p);
++    q.memcpy(p, v.data(), v.size() * sizeof(T)).wait_and_throw();
++    return p;
++  };
++  std::vector<BF> attn(rows * k, BF(0.f)), res(rows * n, BF(0.f)), ref_res(res);
++  std::vector<uint16_t> ab(k + n, 0);
++  std::vector<float> gate(rows * stride, 4.f), y(rows * n, 1.f);
++  for (int r = 0; r < rows; ++r) {
++    for (int h = 0; h < k; h += 128) attn[r * k + h] = BF(float(1 + r % 3));
++    for (int j = 0; j < k; ++j) gate[r * stride + offset + j] = 0.f;
++  }
++  for (int g = 0; g < groups; ++g)
++    ab[g * 256 + g * 17] = g == 0 ? 0x4200 : 0x3f80;  // 32, then 1
++  for (int j = 0; j < n; ++j) ab[k + j] = (j & 1) ? 0xbf80 : 0x4000;
++  auto *x = upload(attn);
++  auto *ref_x = upload(attn);
++  auto *a = upload(ab);
++  auto *gates = upload(gate) + offset;
++  auto *base = upload(y);
++  auto *corrected = upload(y);
++  auto *gain = upload(std::vector<BF>(n, BF(0.f)));
++  auto *r0 = upload(res);
++  auto *r1 = upload(res);
++  auto *mid = upload(std::vector<float>(rows, 0.f));
++  std::vector<float> parts(rows * groups, 0.f);
++  auto *p = upload(parts);
++  std::vector<int8_t> codes(rows * n), ref_codes(rows * n);
++  auto *aq = upload(codes);
++  auto *sa = upload(std::vector<float>(rows * (n / 256), 0.f));
++  auto *rs = upload(std::vector<BF>(rows * 32, BF(0.f)));
++  gpu::gate_apply_unrot128_strided(q, ref_x, gates, rows, k, stride);
++  gpu::gate_apply_unrot128_strided_qat_prequant(q, x, gates, rows, k, stride, aq, sa, rs, a, p);
++  q.memcpy(attn.data(), ref_x, attn.size() * sizeof(BF)).wait_and_throw();
++  q.memcpy(parts.data(), p, parts.size() * sizeof(float)).wait_and_throw();
++  for (int r = 0; r < rows; ++r)
++    for (int g = 0; g < groups; ++g) {
++      const float want = float(attn[r * k + g * 256 + g * 17]) * (g == 0 ? 32.f : 1.f);
++      if (want == 0 || parts[r * groups + g] != want)
++        throw std::runtime_error("wrong gated rank-one partial");
++    }
++  gpu::rank1_add(q, ref_x, a, rows, k, n, corrected, n, mid);
++  auto run = [&](float *src, BF *dst, bool fused) {
++    xenithium::kernels::muse_pair_post_norm_rmsnorm_qat(
++        q, src, nullptr, 0, dst, gain, gain, n, 1e-5f, 1e-5f, rows, true, nullptr,
++        aq, sa, rs, 32, fused ? p : nullptr, fused ? a + k : nullptr);
++  };
++  run(corrected, r0, false);
++  q.memcpy(ref_codes.data(), aq, ref_codes.size()).wait_and_throw();
++  run(base, r1, true);
++  q.memcpy(codes.data(), aq, codes.size()).wait_and_throw();
++  q.memcpy(ref_res.data(), r0, res.size() * sizeof(BF)).wait_and_throw();
++  q.memcpy(res.data(), r1, res.size() * sizeof(BF)).wait_and_throw();
++  if (std::memcmp(ref_res.data(), res.data(), res.size() * sizeof(BF)) || codes != ref_codes)
++    throw std::runtime_error("fused correction differs on exact post-norm fixture");
++  for (auto *ptr : owned) fab.release(ptr);
++}
++
+ }  // namespace
+ 
+ int main() {
+@@ -51,5 +121,6 @@
+   check(fab, 1, 6656, 4096, 0, 4096);    // decode gate
+   check(fab, 40, 6656, 4096, 4608, 8704);  // fused QAT Q|K|V|gate prefill
+   check(fab, 17, 4096, 6656, 0, 6656);   // output projection, multi-row verify shape
++  for (int rows : {1, 17, 24, 40}) check_fusion(fab, rows);
+   return 0;
+ }
