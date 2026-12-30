@@ -1,0 +1,800 @@
+diff --git c/docs/lora.md i/docs/lora.md
+index b726912..4cb2f85 100644
+--- c/docs/lora.md
++++ i/docs/lora.md
+@@ -36,6 +36,26 @@ A published rank-32 adapter of Qwen3.8-27B that exercises every supported module
+ [`muni501/Qwen3.8-27B-hermes-r32-lora`](https://huggingface.co/muni501/Qwen3.8-27B-hermes-r32-lora) (Apache-2.0, 638 MB,
+ 512 F32 tensors: q / k / v / o on the 16 full-attention layers, gate / up / down on all 64).
+ 
++### Experimental Muse Thinkingless (TP1)
++
++For Muse-Glimmer-1.5-30B only, this experiment bypasses the generic `--lora` path. Set
++`XEN_MUSE_THINKINGLESS_ADAPTER` to the directory containing the Thinkingless PEFT files, and pass `--tp 1`:
++
++```bash
++XEN_MUSE_THINKINGLESS_ADAPTER=/path/to/Thinkingless-Adapter \
++  build/xenithium-server --model /path/to/Muse-Glimmer-1.5-30B --tp 1
++```
++
++Unset the variable to serve the unmodified base. With `--plan`, the same adapter is checked without opening a GPU.
++The runtime requires rank and alpha both 1, native BF16 A/B pairs, and exactly the ten `self_attn.o_proj` targets at
++zero-based layers 3, 7, 11, 15, 19, 23, 27, 31, 35, 39 plus layer 51's `self_attn.gate_proj`. It computes the
++rank-one delta from BF16 activations with an FP32 dot and adds it to the FP32 projection output, before sigmoid or
++post-attention normalization, respectively. This path does not round the intermediate to BF16 or repack the base
++weights. On adapted `o_proj` layers the QAT path materializes the gated BF16 rows before quantizing them for the base
++projection. Prefill, decode and speculative verification all use the adapter. The drafter is unchanged. Persistent
++KV spill tags distinguish adapter weights from the base and other Thinkingless weights. No on-card measurements or
++reference-logit parity are established here.
++
+ ## What is supported
+ 
+ | | |
+diff --git c/docs/server-env.md i/docs/server-env.md
+index ce21d1d..86e85ae 100644
+--- c/docs/server-env.md
++++ i/docs/server-env.md
+@@ -43,6 +43,10 @@ the KV pool, host RAM, exactness of the output). Speeds depend on the machine an
+ For the separate, default-off trained Swift indexer environment variables and compatibility rules, see
+ [trained K8V4 QSA](trained-k8v4-qsa.md).
+ 
++Experimental Muse TP1 only: export `XEN_MUSE_THINKINGLESS_ADAPTER=/path/to/Thinkingless-Adapter` before invocation
++to load the rank-one Thinkingless adapter at startup. The server reads this variable directly; it is not a launcher
++setting or `--lora` alias. Unset or empty is stock Muse. See [LoRA adapters](lora.md#experimental-muse-thinkingless-tp1).
++
+ ## Per-model settings files
+ 
+ Each served checkpoint keeps its own settings in a file named `<id>.env`. A file names its checkpoint with `XEN_MODEL`.
+diff --git c/include/xenithium/arch/muse/engine_model.hpp i/include/xenithium/arch/muse/engine_model.hpp
+index 03b62c9..b8beaad 100644
+--- c/include/xenithium/arch/muse/engine_model.hpp
++++ i/include/xenithium/arch/muse/engine_model.hpp
+@@ -54,6 +54,7 @@ struct EngineOptions {
+   float engram_graft_tau = 0.0f;
+   std::string qsa_model;        // opt-in distilled 13-global KVQSA indexer safetensors (empty = stock dense)
+   int qsa_topk = 512;           // selected 4-token blocks per global layer (64..2048)
++  std::string thinkingless_adapter;  // exact TP1 Muse Thinkingless PEFT directory (empty = off)
+ };
+ 
+ struct EngineStats {
+diff --git c/include/xenithium/arch/muse/thinkingless.hpp i/include/xenithium/arch/muse/thinkingless.hpp
+new file mode 100644
+index 0000000..d992f33
+--- /dev/null
++++ i/include/xenithium/arch/muse/thinkingless.hpp
+@@ -0,0 +1,31 @@
++// Host validation and placement for the published Muse Thinkingless rank-one PEFT adapter.
++#pragma once
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++#include "xenithium/arch/muse/config.hpp"
++
++namespace xenithium::arch::muse {
++
++inline constexpr char kThinkinglessEnv[] = "XEN_MUSE_THINKINGLESS_ADAPTER";
++
++struct ThinkinglessWeights {
++  enum class Kind { none, gate, output };
++  struct Projection {
++    Kind kind = Kind::none;
++    int in = 0, out = 0;
++    size_t offset = 0;  // values[offset : offset+in] is A; the following out entries are B
++  };
++
++  std::array<Projection, 52> layers{};
++  std::vector<uint16_t> values;  // native BF16 words, contiguous for one GPU upload
++  uint64_t fingerprint = 0;     // identify the KV cache's adapter, not an authenticity check
++
++  static ThinkinglessWeights load(const std::string &dir, const Config &cfg, int cards);
++};
++
++}  // namespace xenithium::arch::muse
+diff --git c/include/xenithium/model/adapter.hpp i/include/xenithium/model/adapter.hpp
+index 7ca6e2e..d7d2834 100644
+--- c/include/xenithium/model/adapter.hpp
++++ i/include/xenithium/model/adapter.hpp
+@@ -21,17 +21,20 @@ namespace xenithium::model {
+ struct LoraTarget {
+   int layer = 0;
+   std::string module;  // the Linear's path inside its layer, as the base checkpoint names it: "self_attn.q_proj"
+-  const TensorInfo *a = nullptr;  // [rank][in], F32
+-  const TensorInfo *b = nullptr;  // [out][rank], F32
++  const TensorInfo *a = nullptr;  // [rank][in]
++  const TensorInfo *b = nullptr;  // [out][rank]
+ };
+ 
++enum class LoraStorage { f32, bf16 };
++
+ class Adapter {
+  public:
+   // Opens and validates `dir`. layers_prefix: the base checkpoint's name of its decoder layers
+   // ("model.language_model.layers."). Throws std::runtime_error naming the key or tensor when the adapter is not a
+   // plain LoRA (peft_type, DoRA, rsLoRA, bias, modules_to_save, per-module rank / alpha, fan_in_fan_out), a tensor is
+-  // not a lora_A / lora_B of a decoder layer's module, is not F32, or an A / B pair is incomplete or disagrees with r.
+-  static Adapter open(const std::string &dir, std::string_view layers_prefix);
++  // not a lora_A / lora_B of a decoder layer's module, has the wrong storage dtype, or its pair is incomplete or
++  // disagrees with r. Existing callers require F32 by default; BF16 is an explicit opt-in.
++  static Adapter open(const std::string &dir, std::string_view layers_prefix, LoraStorage storage = LoraStorage::f32);
+ 
+   Adapter(Adapter &&) = default;
+   Adapter &operator=(Adapter &&) = default;
+@@ -42,10 +45,11 @@ class Adapter {
+   const std::string &name() const { return name_; }              // the directory's own name
+   const std::string &base_model() const { return base_model_; }  // base_model_name_or_path ("" when absent)
+   int rank() const { return rank_; }
+-  float scale() const { return scale_; }  // lora_alpha / r
++  double alpha() const { return alpha_; }
++  float scale() const { return static_cast<float>(alpha_ / rank_); }
+   const std::vector<LoraTarget> &targets() const { return targets_; }  // by layer, then module name
+ 
+-  // A target tensor's values as bf16 bits, row-major (the file's F32 rounded to nearest even).
++  // A target tensor's values as bf16 bits, row-major (F32 rounded to nearest even; BF16 copied as-is).
+   std::vector<uint16_t> read_bf16(const TensorInfo &t) const;
+ 
+  private:
+@@ -54,7 +58,7 @@ class Adapter {
+   Checkpoint ck_;
+   std::string name_, base_model_;
+   int rank_ = 0;
+-  float scale_ = 1.f;
++  double alpha_ = 1.0;
+   std::vector<LoraTarget> targets_;
+ };
+ 
+diff --git c/src/arch/muse/engine_kernels.cpp i/src/arch/muse/engine_kernels.cpp
+index eb17bb7..237c80a 100644
+--- c/src/arch/muse/engine_kernels.cpp
++++ i/src/arch/muse/engine_kernels.cpp
+@@ -60,6 +60,29 @@ inline float w4_value(const W4E &m, int r, int kk) {
+ 
+ }  // namespace
+ 
++namespace {
++class Rank1DotK;
++class Rank1AddK;
++inline float bf16_bits_to_float(uint16_t bits) { return __builtin_bit_cast(float, static_cast<uint32_t>(bits) << 16); }
++}  // namespace
++
++void rank1_add(sycl::queue &q, const bf16 *x, const uint16_t *ab, int rows, int in, int out, float *y, int ld, float *mid) {
++  constexpr int wg = 256;
++  q.parallel_for<Rank1DotK>(sycl::nd_range<1>(static_cast<size_t>(rows) * wg, wg), [=](sycl::nd_item<1> it) {
++    const size_t row = it.get_group(0);
++    const int lane = static_cast<int>(it.get_local_id(0));
++    const bf16 *xr = x + row * in;
++    float part = 0.f;
++    for (int j = lane; j < in; j += wg) part += b2f(xr[j]) * bf16_bits_to_float(ab[j]);
++    const float dot = sycl::reduce_over_group(it.get_group(), part, sycl::plus<float>());
++    if (lane == 0) mid[row] = dot;
++  });
++  q.parallel_for<Rank1AddK>(sycl::range<1>(static_cast<size_t>(rows) * out), [=](sycl::id<1> id) {
++    const size_t row = id[0] / out, col = id[0] % out;
++    y[row * ld + col] += mid[row] * bf16_bits_to_float(ab[in + col]);
++  });
++}
++
+ // ---- embedding: W4 dequant + weight-less RMSNorm ----------------------------------------------------------------
+ namespace {
+ class EmbedNormK;
+diff --git c/src/arch/muse/engine_kernels.hpp i/src/arch/muse/engine_kernels.hpp
+index 3133e80..d349891 100644
+--- c/src/arch/muse/engine_kernels.hpp
++++ i/src/arch/muse/engine_kernels.hpp
+@@ -16,6 +16,10 @@ namespace xenithium::arch::muse::gpu {
+ 
+ using bf16 = sycl::ext::oneapi::bfloat16;
+ 
++// Adds B*(A*x) at unit scale. x [rows][in] and packed A [in], B [out] are BF16; the dot and output stay FP32.
++// y points to the first output column, ld is its full row stride, mid has rows elements. Queue must be in-order.
++void rank1_add(sycl::queue &q, const bf16 *x, const uint16_t *ab, int rows, int in, int out, float *y, int ld, float *mid);
++
+ // One W4 ct_zp g32 matrix in the engine's block layout (load::W4Weights).
+ struct W4E {
+   const uint8_t *w = nullptr;          // [k/128][n/16][1024]: block (g, t), byte (kp * 16 + lane) = codes k = 2kp, 2kp+1 of row t*16+lane
+diff --git c/src/arch/muse/engine_model.cpp i/src/arch/muse/engine_model.cpp
+index cb00775..4835995 100644
+--- c/src/arch/muse/engine_model.cpp
++++ i/src/arch/muse/engine_model.cpp
+@@ -12,6 +12,7 @@
+ // partials are summed on the two-card wire (kernels/comm/wire.hpp pair_reduce_rows); attention splits the q / kv heads
+ // (16 q + 1 kv head per card), the residual and the norms are replicated on both cards.
+ #include "xenithium/arch/muse/engine_model.hpp"
++#include "xenithium/arch/muse/thinkingless.hpp"
+ #include "engram_graft/graft_adapter.hpp"
+ #include "xenithium/engram_graft/graft_layer.hpp"
+ #include "xenithium/arch/muse/vision.hpp"
+@@ -182,6 +183,7 @@ struct EngineModel::Impl {
+     QatMat q4, k4, v4, gate4, qkvg4, o4, mlp_gu4, down4;  // QAT g256 (qkvg4 fused when onednn=1)
+     mix::MixMat q_m, k_m, v_m, gate_m, o_m, mlp_gu_m, mlp_down_m;  // kind=mix ggml weights
+     const bf16 *in_norm = nullptr, *post_attn = nullptr, *pre_ffn = nullptr, *post_ffn = nullptr;
++    const uint16_t *thinkingless_gate = nullptr, *thinkingless_o = nullptr;  // packed A then B, TP1 only
+   };
+   struct CardState {
+     std::vector<LayerW> layers;
+@@ -352,6 +354,14 @@ struct EngineModel::Impl {
+   bool spill_enabled = false;
+   bool spill_ram_mode = false;
+   uint64_t spill_tag = 0;
++  struct ReleaseDevice {
++    Fabric *fab;
++    void operator()(void *p) const noexcept { try { fab->release(p); } catch (...) {} }
++  };
++  uint64_t thinkingless_fingerprint = 0;
++  std::unique_ptr<uint16_t, ReleaseDevice> thinkingless_ab{nullptr, {&fab}};
++  // One FP32 dot per row, reused serially on TP1's compute queue. Released after graphs are cleared and queues drained.
++  std::unique_ptr<float, ReleaseDevice> thinkingless_mid{nullptr, {&fab}};
+   model::KvSpill disk_spill;
+   uint64_t ram_cap = 0;
+   uint64_t ram_bytes = 0;
+@@ -635,6 +645,10 @@ struct EngineModel::Impl {
+     }
+     mix_u64(kvqsa ? 1ULL : 0ULL);
+     if (kvqsa) { mix_u64(static_cast<uint64_t>(kvqsa->top_k_blocks())); mix_str(opts.qsa_model); }
++    if (thinkingless_mid) {
++      mix_str("muse-thinkingless-rank1-fp32-v1");
++      mix_u64(thinkingless_fingerprint);
++    }
+     mix_str(model_dir);
+     uint64_t base_tag = h ? h : 1ULL;
+     spill_tag = engram_graft::combine_spill_tag(
+@@ -820,6 +834,8 @@ struct EngineModel::Impl {
+     cfg = Config::load(dir);
+     C = static_cast<int>(fab.size());
+     if (C != 1 && C != 2 && C != 4) fail("the engine runs on 1, 2, or 4 cards (TP1/TP2/TP4), fabric has " + std::to_string(C));
++    const auto thinkingless = opts.thinkingless_adapter.empty() ? ThinkinglessWeights{} :
++        ThinkinglessWeights::load(opts.thinkingless_adapter, cfg, C);
+     if (cfg.heads % C || (cfg.kv_heads % C && C % cfg.kv_heads) || (cfg.heads / C) % std::max(1, cfg.kv_heads / C))
+       fail("the head counts do not split over " + std::to_string(C) + " cards");
+     stats.layers = cfg.layers;
+@@ -899,6 +915,7 @@ struct EngineModel::Impl {
+     }
+     const auto t0 = std::chrono::steady_clock::now();
+     load();
++    if (!thinkingless.values.empty()) upload_thinkingless(thinkingless);
+     load_drafter();
+     copy_max_rows = 16;
+     if (opts.copy_lookup && dflash && !row_split) {
+@@ -1081,6 +1098,25 @@ struct EngineModel::Impl {
+   T *alloc(int c, size_t n) {
+     return static_cast<T *>(fab.alloc(static_cast<size_t>(c), std::max<size_t>(n * sizeof(T), 4096)));
+   }
++
++  void upload_thinkingless(const ThinkinglessWeights &plan) {
++    thinkingless_ab.reset(alloc<uint16_t>(0, plan.values.size()));
++    thinkingless_mid.reset(alloc<float>(0, rows_max));
++    auto *ab = thinkingless_ab.get();
++    const size_t bytes = plan.values.size() * sizeof(uint16_t);
++    fab.compute(0).memcpy(ab, plan.values.data(), bytes).wait_and_throw();
++    auto &layers = cs[0].layers;
++    for (size_t l = 0; l < plan.layers.size(); ++l) {
++      const auto &p = plan.layers[l];
++      if (p.kind == ThinkinglessWeights::Kind::gate) layers[l].thinkingless_gate = ab + p.offset;
++      if (p.kind == ThinkinglessWeights::Kind::output) layers[l].thinkingless_o = ab + p.offset;
++    }
++    thinkingless_fingerprint = plan.fingerprint;
++    if (!opts.quiet)
++      std::fprintf(stderr, "muse: Thinkingless adapter active (TP1, rank=alpha=1, 11 projections, %zu BF16 weight bytes, %s)\n",
++                   bytes, opts.thinkingless_adapter.c_str());
++  }
++
+   template <class T>
+   T *alloc_kv(int c, size_t n, bool host_mem) {
+     if (!host_mem) return alloc<T>(c, n);
+@@ -2566,6 +2602,10 @@ struct EngineModel::Impl {
+           gemm(c, w.v, &w.v4, &w.v_m, S.xn, S.v_f, cnt, KVDl);
+           gemm(c, w.gate, &w.gate4, &w.gate_m, S.xn, S.gate_f, cnt, QDl);
+         }
++        if (w.thinkingless_gate) {
++          float *gate = fused_qkvg ? S.qkvg_f + QDl + 2 * KVDl : S.gate_f;
++          gpu::rank1_add(q, S.xn, w.thinkingless_gate, cnt, D, QDl, gate, fused_qkvg ? QKVGl : QDl, thinkingless_mid.get());
++        }
+       }
+       if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.qkvg_ms += ms(t0, t1); t0 = t1; }
+       for (int c = 0; c < C; ++c) {
+@@ -2693,7 +2733,9 @@ struct EngineModel::Impl {
+         const int cnt = S.rows_c;
+         sycl::queue &q = fab.compute(static_cast<size_t>(c));
+         const bool fused_qkvg = can_qat_qkvg(c, l);
+-        const bool fused_gate_q = fused_qkvg && w.o4.corr != nullptr && !w.o_m.valid() && !debug && S.qat_aq != nullptr && S.qat_sa != nullptr && S.qat_rs != nullptr;
++        // The fused gate+prequant emits only QAT codes; the rank-one o_proj also needs the gated BF16 rows.
++        const bool fused_gate_q = !w.thinkingless_o && fused_qkvg && w.o4.corr != nullptr && !w.o_m.valid() && !debug &&
++                                  S.qat_aq != nullptr && S.qat_sa != nullptr && S.qat_rs != nullptr;
+         if (fused_gate_q) {
+           if (kv_i4)
+             gpu::gate_apply_unrot128_strided_qat_prequant(q, S.attn_b, S.qkvg_f + QDl + 2 * KVDl, cnt, QDl, QKVGl,
+@@ -2712,7 +2754,11 @@ struct EngineModel::Impl {
+             gpu::gate_apply(q, S.attn_b, S.gate_f, cnt * QDl);
+           if (tap0 && l == 0 && c == 0) tap("gated", S.attn_b, static_cast<size_t>(cnt) * QDl, true);
+           qat_prequant(c, S.attn_b, cnt, QDl);
+-          if (!lane_here) gemm(c, w.o, &w.o4, &w.o_m, S.attn_b, S.o_f, cnt, D);
++          if (!lane_here) {
++            gemm(c, w.o, &w.o4, &w.o_m, S.attn_b, S.o_f, cnt, D);
++            if (w.thinkingless_o)
++              gpu::rank1_add(q, S.attn_b, w.thinkingless_o, cnt, QDl, D, S.o_f, D, thinkingless_mid.get());
++          }
+         }
+       }
+       if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.gate_o_ms += ms(t0, t1); t0 = t1; }
+@@ -2844,7 +2890,8 @@ struct EngineModel::Impl {
+           const bool do_qat = (graft_on && l == 0) ? false : (next_is_layer ? can_qat_qkvg(c, l + 1) : can_qat_head(c));
+           if (next_is_layer) qat_ready_qkvg[static_cast<size_t>(c)] = do_qat;
+           else qat_ready_head[static_cast<size_t>(c)] = do_qat;
+-          const bool keep_xn = (!next_is_layer && cap_on) || (next_is_layer && kvqsa && kvqsa->global_index(l + 1) >= 0);
++          const bool keep_xn = (!next_is_layer && cap_on) || (next_is_layer &&
++              ((kvqsa && kvqsa->global_index(l + 1) >= 0) || S.layers[static_cast<size_t>(l + 1)].thinkingless_gate));
+           kernels::muse_pair_post_norm_rmsnorm_qat(
+               fab.compute(static_cast<size_t>(c)), S.o_f, tp_col ? &S.wire : nullptr, par,
+               S.res, w.post_ffn, next_norm, D, cfg.post_norm_eps, cfg.rms_eps, cnt, next_centered,
+diff --git c/src/arch/muse/serve.cpp i/src/arch/muse/serve.cpp
+index 45debef..52caab6 100644
+--- c/src/arch/muse/serve.cpp
++++ i/src/arch/muse/serve.cpp
+@@ -11,6 +11,7 @@
+ #include "xenithium/arch/common/dflash.hpp"
+ #include "xenithium/arch/muse/config.hpp"
+ #include "xenithium/arch/muse/engine_model.hpp"
++#include "xenithium/arch/muse/thinkingless.hpp"
+ #include "xenithium/arch/muse/vision.hpp"
+ #include "engram_graft/graft_adapter.hpp"
+ #include "engram_graft/graft_plan.hpp"
+@@ -36,9 +37,25 @@ bool muse_needs_col_split(const serve::Options &o) {
+          !o.engram_graft.empty() || !o.qsa_model.empty() || (o.drafter != 0 && !o.drafter_model.empty());
+ }
+ 
++std::string thinkingless_dir() {
++  const char *path = std::getenv(kThinkinglessEnv);
++  return path ? path : "";
++}
++
++ThinkinglessWeights check_thinkingless(const std::string &dir, const Config &cfg, int cards) {
++  if (dir.empty()) return {};
++  try {
++    return ThinkinglessWeights::load(dir, cfg, cards);
++  } catch (const std::exception &e) {
++    throw serve::OptionError(std::string(kThinkinglessEnv) + ": " + e.what());
++  }
++}
++
+ void check(const serve::Options &o) {
+   if ((o.tp != 1 && o.tp != 2 && o.tp != 4) || o.card != 0)
+     throw serve::OptionError("Muse runs on 1, 2, or 4 cards: --tp 1|2|4 --card 0");
++  if (o.tp != 1 && !thinkingless_dir().empty())
++    throw serve::OptionError(std::string(kThinkinglessEnv) + " requires --tp 1");
+   if (o.kv != "bf16" && o.kv != "int8" && o.kv != "int4")
+     throw serve::OptionError("Muse serves --kv bf16, int8, or int4 (int4 KV: all 52 layers rotated g64 asym int4 K/V, 4.5 bits/elem)");
+   const char *tp2_row_env = std::getenv("XEN_MUSE_TP2_ROW");
+@@ -114,9 +131,12 @@ int snapshots_of(const serve::Options &o, const Config &c) {
+ class Backend final : public serve::Backend {
+  public:
+   explicit Backend(const serve::Options &o) {
++    EngineOptions eo;
++    eo.thinkingless_adapter = thinkingless_dir();
++    if (!eo.thinkingless_adapter.empty())
++      (void)check_thinkingless(eo.thinkingless_adapter, Config::load(o.model_dir), o.tp);
+     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
+     fab_ = std::make_unique<Fabric>(*loader_, serve::cards_for(*loader_, o.tp, o.card, "muse", true, true), false);
+-    EngineOptions eo;
+     eo.slots = o.slots;
+     eo.context = o.context;
+     eo.prefill_chunk = chunk_of(o);
+@@ -253,6 +273,8 @@ class Backend final : public serve::Backend {
+ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::string_view) {
+   check(o);
+   constexpr double G = 1073741824.0;
++  const Config c = Config::load(o.model_dir);
++  const auto thinkingless = check_thinkingless(thinkingless_dir(), c, o.tp);
+   const auto ck = model::Checkpoint::open(o.model_dir);
+   const auto arch = model::open_arch(cfg);
+   model::DeployParams p;
+@@ -277,12 +299,15 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
+     else
+       m.weights_gib += r.resident_bytes / G;
+   }
+-  {
+-    const Config c = Config::load(o.model_dir);
+-    const bool df = o.drafter != 0 && !o.drafter_model.empty();
+-    m.prefix_gib = snapshots_of(o, c) * static_cast<double>(EngineModel::snapshot_bytes(c, chunk_of(o), o.kv, o.tp, df)) / G;
+-  }
++  const bool df = o.drafter != 0 && !o.drafter_model.empty();
++  m.prefix_gib = snapshots_of(o, c) * static_cast<double>(EngineModel::snapshot_bytes(c, chunk_of(o), o.kv, o.tp, df)) / G;
+   m.scratch_gib = 0.25 + 0.35 * static_cast<double>(chunk_of(o)) / 256.0;  // activations (est)
++  if (!thinkingless.values.empty()) {
++    m.weights_gib += thinkingless.values.size() * sizeof(uint16_t) / G;
++    // Mirrors the engine's rows_max and 4 KiB minimum allocation.
++    const int rows = std::max({chunk_of(o), o.slots, df ? step_rows_env() : 1});
++    m.scratch_gib += std::max<size_t>(4096, static_cast<size_t>(rows) * sizeof(float)) / G;
++  }
+   return serve::plan_json(m);
+ }
+ 
+diff --git c/src/arch/muse/sources.cmake i/src/arch/muse/sources.cmake
+index 89cb657..a5bf36a 100644
+--- c/src/arch/muse/sources.cmake
++++ i/src/arch/muse/sources.cmake
+@@ -6,6 +6,6 @@
+ # SERVE: the serving backend (serve.cpp).
+ # Changed in 2026 by nxtlvltech: new arch module (not upstream; see NOTICE, CHANGES.md).
+ xenithium_arch_sources(
+-  HOST config.cpp weights.cpp model.cpp arch.cpp
++  HOST config.cpp weights.cpp model.cpp arch.cpp thinkingless.cpp
+   DEVICE engine_model.cpp engine_kernels.cpp kvqsa.cpp mix_kernels.cpp vision.cpp
+   SERVE serve.cpp)
+diff --git c/src/arch/muse/thinkingless.cpp i/src/arch/muse/thinkingless.cpp
+new file mode 100644
+index 0000000..198693a
+--- /dev/null
++++ i/src/arch/muse/thinkingless.cpp
+@@ -0,0 +1,64 @@
++#include "xenithium/arch/muse/thinkingless.hpp"
++
++#include <stdexcept>
++#include <string_view>
++
++#include "xenithium/model/adapter.hpp"
++
++namespace xenithium::arch::muse {
++namespace {
++
++[[noreturn]] void fail(const std::string &why) { throw std::runtime_error("Muse Thinkingless adapter: " + why); }
++
++constexpr std::string_view kLayers = "language_model.layers.";
++constexpr std::string_view kOutput = "self_attn.o_proj", kGate = "self_attn.gate_proj";
++constexpr int kGateLayer = 51;
++constexpr std::array<int, 10> kOutputLayers{3, 7, 11, 15, 19, 23, 27, 31, 35, 39};
++constexpr bool is_output(int layer) {
++  for (int l : kOutputLayers) if (layer == l) return true;
++  return false;
++}
++
++}  // namespace
++
++ThinkinglessWeights ThinkinglessWeights::load(const std::string &dir, const Config &cfg, int cards) {
++  if (cards != 1) fail("requires TP1");
++  ThinkinglessWeights plan;
++  if (cfg.layers != static_cast<int>(plan.layers.size()) || cfg.hidden != 6656 || cfg.heads != 32 || cfg.head_dim != 128)
++    fail("requires Muse-Glimmer-1.5-30B geometry (52 layers, hidden 6656, 32 attention heads of width 128)");
++  const auto adapter = model::Adapter::open(dir, kLayers, model::LoraStorage::bf16);
++  if (adapter.rank() != 1 || adapter.alpha() != 1.0) fail("requires r = lora_alpha = 1");
++  const int qd = cfg.heads * cfg.head_dim;
++  plan.values.reserve((kOutputLayers.size() + 1) * (cfg.hidden + qd));
++  uint64_t fingerprint = 14695981039346656037ULL;
++  const auto append = [&](const model::TensorInfo &t) {
++    const auto v = adapter.read_bf16(t);
++    for (uint16_t bits : v) {
++      if ((bits & 0x7f80u) == 0x7f80u) fail(t.name + " contains a nonfinite BF16 weight");
++      fingerprint = (fingerprint ^ (bits & 0xffu)) * 1099511628211ULL;
++      fingerprint = (fingerprint ^ (bits >> 8)) * 1099511628211ULL;
++    }
++    plan.values.insert(plan.values.end(), v.begin(), v.end());
++  };
++  for (const auto &target : adapter.targets()) {
++    const auto stem = std::to_string(target.layer) + '.' + target.module;
++    const bool gate = target.layer == kGateLayer && target.module == kGate;
++    if (!gate && !(is_output(target.layer) && target.module == kOutput)) fail("unexpected projection " + stem);
++    const std::string name = "base_model.model." + std::string(kLayers) + stem;
++    if (target.a->name != name + ".lora_A.weight" || target.b->name != name + ".lora_B.weight")
++      fail("noncanonical PEFT name for " + stem);
++    const int in = gate ? cfg.hidden : qd, out = gate ? qd : cfg.hidden;
++    if (target.a->dim(1) != in) fail(target.a->name + " has wrong shape (expected [1, " + std::to_string(in) + "])");
++    if (target.b->dim(0) != out) fail(target.b->name + " has wrong shape (expected [" + std::to_string(out) + ", 1])");
++    plan.layers[static_cast<size_t>(target.layer)] = {gate ? Kind::gate : Kind::output, in, out, plan.values.size()};
++    append(*target.a);
++    append(*target.b);
++  }
++  for (int layer : kOutputLayers)
++    if (plan.layers[layer].kind == Kind::none) fail("missing " + std::to_string(layer) + "." + std::string(kOutput));
++  if (plan.layers[kGateLayer].kind == Kind::none) fail("missing " + std::to_string(kGateLayer) + "." + std::string(kGate));
++  plan.fingerprint = fingerprint;
++  return plan;
++}
++
++}  // namespace xenithium::arch::muse
+diff --git c/src/model/adapter.cpp i/src/model/adapter.cpp
+index 37e4c1d..b12dbe7 100644
+--- c/src/model/adapter.cpp
++++ i/src/model/adapter.cpp
+@@ -78,7 +78,7 @@ bool parse_name(std::string_view name, std::string_view layers_prefix, int &laye
+ 
+ }  // namespace
+ 
+-Adapter Adapter::open(const std::string &dir, std::string_view layers_prefix) {
++Adapter Adapter::open(const std::string &dir, std::string_view layers_prefix, LoraStorage storage) {
+   const json::Value cfg = read_config(dir);
+   if (const std::string *type = cfg.get_string("peft_type"); !type || *type != "LORA") fail("adapter_config.json: peft_type must be LORA");
+   const int rank = positive_int(cfg, "r");
+@@ -101,7 +101,8 @@ Adapter Adapter::open(const std::string &dir, std::string_view layers_prefix) {
+   if (ad.name_.empty()) ad.name_ = std::filesystem::path(dir).lexically_normal().parent_path().filename().string();  // "dir/"
+   if (const std::string *base = cfg.get_string("base_model_name_or_path")) ad.base_model_ = *base;
+   ad.rank_ = rank;
+-  ad.scale_ = static_cast<float>(alpha->num / rank);
++  ad.alpha_ = alpha->num;
++  const DType expected = storage == LoraStorage::bf16 ? DType::bf16 : DType::f32;
+ 
+   std::map<std::pair<int, std::string>, LoraTarget> found;  // ordered: by layer, then module
+   for (const TensorInfo &t : ad.ck_.tensors()) {
+@@ -110,12 +111,15 @@ Adapter Adapter::open(const std::string &dir, std::string_view layers_prefix) {
+     bool is_a = false;
+     if (!parse_name(t.name, layers_prefix, layer, module, is_a))
+       fail(t.name + " is not a lora_A / lora_B weight of a decoder layer (" + std::string(kPeftRoot) + std::string(layers_prefix) + "<layer>.<module>.lora_{A,B}.weight)");
+-    if (t.dtype != DType::f32) fail(t.name + " is " + t.dtype_str + ", the A / B matrices must be F32");
++    if (t.dtype != expected)
++      fail(t.name + " is " + t.dtype_str + ", the A / B matrices must be " + (expected == DType::bf16 ? "BF16" : "F32"));
+     if (t.shape.size() != 2 || t.dim(is_a ? 0 : 1) != rank)
+       fail(t.name + " has shape [" + std::to_string(t.dim(0)) + ", " + std::to_string(t.dim(1)) + "], its rank dimension must be r = " + std::to_string(rank));
+     LoraTarget &target = found[{layer, module}];
+     target.layer = layer, target.module = module;
+-    (is_a ? target.a : target.b) = &t;
++    const TensorInfo *&part = is_a ? target.a : target.b;
++    if (part) fail(t.name + " duplicates " + part->name);
++    part = &t;
+   }
+   if (found.empty()) fail("no lora_A / lora_B tensors in " + dir);
+   for (auto &[key, target] : found) {
+@@ -126,21 +130,38 @@ Adapter Adapter::open(const std::string &dir, std::string_view layers_prefix) {
+   return ad;
+ }
+ 
+-std::vector<uint16_t> Adapter::read_bf16(const TensorInfo &t) const {
+-  const std::string &path = ck_.shards()[t.shard].path;
+-  std::vector<float> values(static_cast<size_t>(t.numel()));
+-  if (values.size() * sizeof(float) != t.bytes) fail(t.name + ": " + std::to_string(t.bytes) + " bytes are not its F32 elements");
++namespace {
++
++void read_values(const TensorInfo &t, const std::string &path, void *values) {
+   const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+   if (fd < 0) fail("cannot open " + path);
+   size_t done = 0;
+   while (done < t.bytes) {
+-    const ssize_t got = ::pread(fd, reinterpret_cast<char *>(values.data()) + done, t.bytes - done, static_cast<off_t>(t.offset + done));
++    const ssize_t got = ::pread(fd, static_cast<char *>(values) + done, t.bytes - done, static_cast<off_t>(t.offset + done));
+     if (got < 0 && errno == EINTR) continue;
+     if (got <= 0) break;
+     done += static_cast<size_t>(got);
+   }
+   ::close(fd);
+   if (done != t.bytes) fail("short read of " + t.name);
++}
++
++}  // namespace
++
++std::vector<uint16_t> Adapter::read_bf16(const TensorInfo &t) const {
++  const bool native = t.dtype == DType::bf16;
++  if (!native && t.dtype != DType::f32) fail(t.name + ": expected BF16 or F32 elements");
++  const size_t n = static_cast<size_t>(t.numel());
++  const size_t elem = native ? sizeof(uint16_t) : sizeof(float);
++  if (t.bytes % elem || t.bytes / elem != n) fail(t.name + ": inconsistent byte count for " + t.dtype_str);
++  const std::string &path = ck_.shards().at(t.shard).path;
++  if (native) {
++    std::vector<uint16_t> bits(n);
++    read_values(t, path, bits.data());
++    return bits;
++  }
++  std::vector<float> values(n);
++  read_values(t, path, values.data());
+   std::vector<uint16_t> bits(values.size());
+   std::transform(values.begin(), values.end(), bits.begin(), [](float v) { return kernels::bf16_bits(v); });
+   return bits;
+diff --git c/tests/CMakeLists.txt i/tests/CMakeLists.txt
+index cc035e1..02405c1 100644
+--- c/tests/CMakeLists.txt
++++ i/tests/CMakeLists.txt
+@@ -6,6 +6,7 @@
+ # ---- host --------------------------------------------------------------------------------------------------------------
+ xenithium_test(model LIBS xenithium_model)  # checkpoint parsing (synthetic shards + the real model when present)
+ xenithium_test(muse-host LIBS xenithium_model xenithium_text)  # muse arch host reference: real config.json -> 52-layer pattern, INT4/BF16 loader, tiny forward == tests/muse_ref.py golden (tests/data/muse)
++xenithium_test(muse-thinkingless-host LIBS xenithium_model)  # exact TP1 rank-one BF16 PEFT validation and placement
+ xenithium_test(nemo-host LIBS xenithium_model)  # nemo arch host reference: real params.json -> 40-block table, MXFP4 dequant, weight validator, tiny forward == tests/nemo_ref.py golden (tests/data/nemo)
+ xenithium_test(adapter LIBS xenithium_model)  # a PEFT LoRA directory: refusals by name, the qwen35 placement on one and two cards
+ xenithium_test(qsa-host LIBS xenithium_pack)
+@@ -160,6 +161,7 @@ xenithium_test(dflash GPU LIBS xenithium_kernels xenithium_arch)  # + DFlashConf
+ target_compile_definitions(xenithium-test-dflash PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+ xenithium_test(ple GPU LIBS xenithium_kernels)
+ xenithium_test(lora GPU LIBS xenithium_arch)  # LoRA deltas: lora_apply vs the host reference through the loaded adapter, zero-adapter invariance, the guards
++xenithium_test(muse-thinkingless-kernel GPU LIBS xenithium_arch)  # BF16 rank-one projection with an FP32 mid, contiguous and fused-strided
+ xenithium_test(wire GPU LIBS xenithium_kernels)  # the two-card sums' bits for every row count and slot width
+ set_tests_properties(wire PROPERTIES SKIP_RETURN_CODE 77)  # one GPU visible: skipped
+ xenithium_test(rows16 GPU LIBS xenithium_kernels)  # the 16-row kernel shape keeps every row's bits
+diff --git c/tests/test_muse_thinkingless_host.cpp i/tests/test_muse_thinkingless_host.cpp
+new file mode 100644
+index 0000000..695f85e
+--- /dev/null
++++ i/tests/test_muse_thinkingless_host.cpp
+@@ -0,0 +1,134 @@
++// CPU-only gate: exercise the shipped Thinkingless format without a GPU or model.
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++#include <unistd.h>
++
++#include "xenithium/arch/muse/thinkingless.hpp"
++#include "xenithium/model/adapter.hpp"
++
++namespace fs = std::filesystem;
++using xenithium::arch::muse::Config;
++using xenithium::arch::muse::ThinkinglessWeights;
++
++namespace {
++
++void require(bool ok, const char *message) {
++  if (!ok) throw std::runtime_error(message);
++}
++
++struct Fixture {
++  fs::path dir;
++  Fixture() {
++    std::string pattern = (fs::temp_directory_path() / "muse-thinkingless.XXXXXX").string();
++    if (!mkdtemp(pattern.data())) throw std::runtime_error("cannot create fixture directory");
++    dir = pattern;
++  }
++  ~Fixture() { std::error_code ec; fs::remove_all(dir, ec); }
++
++  void write(int alpha = 1, std::string fault = "") const {
++    std::ofstream(dir / "adapter_config.json") << "{\"peft_type\":\"LORA\",\"r\":1,\"lora_alpha\":" << alpha << '}';
++    std::ostringstream h;
++    std::string data;
++    h << '{';
++    for (int layer : {3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 51}) {
++      if (fault == "missing" && layer == 39) continue;
++      const bool gate = layer == 51;
++      const std::string name = "base_model.model.language_model.layers." +
++                               std::string(fault == "alias" && layer == 3 ? "0" : "") +
++                               std::to_string(fault == "layer" && layer == 39 ? 43 : layer) + ".self_attn." +
++                               (gate && fault != "module" ? "gate_proj" : "o_proj");
++      for (bool a : {true, false}) {
++        if (!a && layer == 51 && fault == "pair") continue;
++        const int dim = (a == gate ? 6656 : 4096) + (!a && layer == 3 && fault == "shape" ? 1 : 0);
++        if (!data.empty()) h << ',';
++        const bool f32 = fault == "dtype" && layer == 3 && a;
++        const char lo = fault == "nonfinite" ? char(0x80) : char(layer + (fault == "different"));
++        const char hi = fault == "nonfinite" ? char(0x7f) : (a ? char(0x3f) : char(0xbf));
++        h << '"' << name << (a ? ".lora_A.weight" : ".lora_B.weight") << "\":{\"dtype\":\""
++          << (f32 ? "F32" : "BF16") << "\",\"shape\":[" << (a ? 1 : dim) << ',' << (a ? dim : 1)
++          << "],\"data_offsets\":[" << data.size() << ',';
++        for (int i = 0; i < dim; ++i) {
++          if (f32) data.append(2, '\0');
++          data.push_back(lo);
++          data.push_back(hi);
++        }
++        h << data.size() << "]}";
++      }
++    }
++    h << '}';
++    std::string header = h.str();
++    header.append((8 - header.size() % 8) % 8, ' ');
++    std::ofstream f(dir / "adapter_model.safetensors", std::ios::binary);
++    const uint64_t n = header.size();
++    for (int i = 0; i < 8; ++i) f.put(static_cast<char>(n >> (8 * i)));
++    f << header << data;
++  }
++};
++
++template<class F> void rejects(F fn, const std::string &diagnostic) {
++  try { fn(); }
++  catch (const std::runtime_error &e) {
++    if (std::string(e.what()).find(diagnostic) != std::string::npos) return;
++    throw;
++  }
++  throw std::runtime_error("expected rejection naming " + diagnostic);
++}
++
++}  // namespace
++
++int main(int argc, char **argv) try {
++  Config cfg;
++  cfg.layers = 52;
++  cfg.hidden = 6656;
++  cfg.heads = 32;
++  cfg.head_dim = 128;
++  Fixture f;
++  f.write();
++  const auto load = [&] { return ThinkinglessWeights::load(f.dir.string(), cfg, 1); };
++  const auto w = load();
++  require(w.values.size() == 11u * (4096 + 6656), "expected exactly 11 A/B pairs");
++  for (int layer = 0; layer < 52; ++layer) {
++    const bool gate = layer == 51, o = layer >= 3 && layer <= 39 && layer % 4 == 3;
++    const auto &p = w.layers[layer];
++    require((p.in != 0) == (o || gate), "wrong adapted layer");
++    if (!p.in) continue;
++    require(p.kind == (gate ? ThinkinglessWeights::Kind::gate : ThinkinglessWeights::Kind::output), "wrong projection kind");
++    require(p.in == (gate ? 6656 : 4096) && p.out == (gate ? 4096 : 6656), "bad planned projection shape");
++    require(w.values.at(p.offset) == (0x3f00 | layer), "BF16 A not copied bit for bit");
++    require(w.values.at(p.offset + p.in) == (0xbf00 | layer), "BF16 B not copied bit for bit");
++  }
++  require(load().fingerprint == w.fingerprint, "same tensor bytes must give the same cache fingerprint");
++  f.write(1, "different");
++  require(load().fingerprint != w.fingerprint, "different tensor bytes must change the cache fingerprint");
++  rejects([&] { ThinkinglessWeights::load(f.dir.string(), cfg, 2); }, "TP1");
++  ++cfg.hidden;
++  rejects(load, "geometry");
++  --cfg.hidden;
++  rejects([&] { xenithium::model::Adapter::open(f.dir.string(), "language_model.layers."); }, "must be F32");
++  f.write(2);
++  rejects(load, "lora_alpha");
++  for (const auto &[fault, diagnostic] : std::vector<std::pair<std::string, std::string>>{
++           {"missing", "39.self_attn.o_proj"}, {"layer", "43.self_attn.o_proj"}, {"module", "51.self_attn.o_proj"},
++           {"alias", "noncanonical PEFT name"}, {"pair", "no lora_B"}, {"shape", "shape"}, {"dtype", "must be BF16"},
++           {"nonfinite", "nonfinite"}}) {
++    f.write(1, fault);
++    rejects(load, diagnostic);
++  }
++  if (argc > 1) {
++    const auto real = ThinkinglessWeights::load(argv[1], cfg, 1);
++    require(real.values.size() == w.values.size(), "published adapter payload size mismatch");
++    std::cout << "Published adapter: 11 BF16 pairs loaded\n";
++  }
++  std::cout << "Muse Thinkingless host tests passed\n";
++  return 0;
++} catch (const std::exception &e) {
++  std::cerr << e.what() << '\n';
++  return 1;
++}
+diff --git c/tests/test_muse_thinkingless_kernel.cpp i/tests/test_muse_thinkingless_kernel.cpp
+new file mode 100644
+index 0000000..7a37e1d
+--- /dev/null
++++ i/tests/test_muse_thinkingless_kernel.cpp
+@@ -0,0 +1,55 @@
++// Device gate: an exact BF16 fixture with a non-BF16-representable A*x checks the FP32
++// accumulator, both projection shapes, the fused gate stride, and untouched neighbors.
++#include <cstdint>
++#include <stdexcept>
++#include <vector>
++
++#include "../src/arch/muse/engine_kernels.hpp"
++#include "xenithium/rt/fabric.hpp"
++#include "xenithium/rt/l0.hpp"
++
++namespace gpu = xenithium::arch::muse::gpu;
++
++namespace {
++
++void check(xenithium::Fabric &fab, int rows, int in, int out, int off, int ld) {
++  std::vector<gpu::bf16> x(static_cast<size_t>(rows) * in, gpu::bf16(0.f));
++  std::vector<uint16_t> ab(in + out, 0);
++  std::vector<float> y(static_cast<size_t>(rows) * ld, 3.f);
++  ab[0] = ab[in - 1] = 0x3f80;  // A has +1 at the first/last column.
++  for (int j = 0; j < out; ++j) ab[in + j] = j % 2 ? 0xbf80 : 0x4000;  // B alternates +2 and -1.
++  for (int r = 0; r < rows; ++r) {
++    x[static_cast<size_t>(r) * in] = gpu::bf16(static_cast<float>(r + 1));
++    x[static_cast<size_t>(r + 1) * in - 1] = gpu::bf16(1.f / 512);
++  }
++  auto *xd = static_cast<gpu::bf16 *>(fab.alloc(0, x.size() * sizeof(gpu::bf16)));
++  auto *abd = static_cast<uint16_t *>(fab.alloc(0, ab.size() * sizeof(uint16_t)));
++  auto *yd = static_cast<float *>(fab.alloc(0, y.size() * sizeof(float)));
++  auto *mid = static_cast<float *>(fab.alloc(0, 4096));
++  auto &q = fab.compute(0);
++  q.memcpy(xd, x.data(), x.size() * sizeof(gpu::bf16));
++  q.memcpy(abd, ab.data(), ab.size() * sizeof(uint16_t));
++  q.memcpy(yd, y.data(), y.size() * sizeof(float));
++  gpu::rank1_add(q, xd, abd, rows, in, out, yd + off, ld, mid);
++  q.memcpy(y.data(), yd, y.size() * sizeof(float)).wait_and_throw();
++  for (int r = 0; r < rows; ++r) {
++    const float ax = r + 1.f + 1.f / 512;
++    for (int j = 0; j < ld; ++j) {
++      const float expect = 3.f + (j < off || j >= off + out ? 0.f : ax * ((j - off) % 2 ? -1.f : 2.f));
++      if (y[static_cast<size_t>(r) * ld + j] != expect)
++        throw std::runtime_error("rank-one result differs from FP32 reference at row " + std::to_string(r) + ", col " + std::to_string(j));
++    }
++  }
++  for (void *p : {static_cast<void *>(xd), static_cast<void *>(abd), static_cast<void *>(yd), static_cast<void *>(mid)}) fab.release(p);
++}
++
++}  // namespace
++
++int main() {
++  const auto loader = xenithium::l0::Loader::open();
++  xenithium::Fabric fab(loader, {0}, false);
++  check(fab, 1, 6656, 4096, 0, 4096);    // decode gate
++  check(fab, 40, 6656, 4096, 4608, 8704);  // fused QAT Q|K|V|gate prefill
++  check(fab, 17, 4096, 6656, 0, 6656);   // output projection, multi-row verify shape
++  return 0;
++}
